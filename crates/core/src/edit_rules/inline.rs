@@ -106,6 +106,41 @@ fn count_unclosed_md_symbol(before: &str, sym: char) -> usize {
     count
 }
 
+/// 判断前文是否存在未闭合的双连 Markdown 强调符号（如 `**ab` 或 `***ab`），
+/// 避免在手打闭合 `**` 的第二个 `*` 时误触发 `*|*` → `**|**` 升级。
+fn has_unclosed_double_md(before: &str, sym: char) -> bool {
+    let chars: Vec<char> = before.chars().collect();
+    let mut open_double = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            i += 2;
+            continue;
+        }
+        if ch == sym {
+            if sym == '_' {
+                let prev_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+                let next_alnum = i + 1 < chars.len() && chars[i + 1].is_ascii_alphanumeric();
+                if prev_alnum && next_alnum {
+                    i += 1;
+                    continue;
+                }
+            }
+            let start = i;
+            while i < chars.len() && chars[i] == sym {
+                i += 1;
+            }
+            if i - start >= 2 {
+                open_double = !open_double;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    open_double
+}
+
 /// 匹配空选区输入空格时的中文全角标点规范化（`》 ` → `> `、`- 【】 ` → `- [ ] `）。
 fn try_remap_cjk_space(line_before: &str, caret: usize) -> Option<EditPlan> {
     // 1. 行首（含可选 0–3 空格与已有 `> ` 嵌套前缀）后紧跟 `》` / `〉` + 空格 → `> `。
@@ -212,10 +247,13 @@ pub fn plan_text_input_with(
         && (matches!(input, "*" | "_" | "`") || (input == "$" && opts.inline_math))
         && line_after.starts_with(input)
     {
-        // `*|*` 再输 `*` 自动升级为 `**|**`（对齐 Typora `module "61":159`）。
+        // `*|*` 再输 `*` 自动升级为 `**|**`（对齐 Typora `module "61":159`）；
+        // 若前文存在未闭合的 `**` / `__`（正在手打闭合符，如 `**ab*|*`），则正常右跳过不升级。
         if matches!(input, "*" | "_")
             && line_before.ends_with(input)
             && !line_after[input.len()..].starts_with(input)
+            && let Some(sym) = input.chars().next()
+            && !has_unclosed_double_md(&line_before[..line_before.len() - input.len()], sym)
         {
             return wrap(text, sel, r, input, input);
         }

@@ -688,7 +688,15 @@ impl EditorView {
                     || syntax.html_block_at(head).is_some()
                     || {
                         let idx = syntax.math.partition_point(|f| f.range.start <= head);
-                        idx > 0 && head <= syntax.math[idx - 1].range.end
+                        idx > 0 && {
+                            let f = &syntax.math[idx - 1];
+                            let inside = head < f.range.end;
+                            let skipping_inline_close = f.kind == pumice_core::MathKind::Inline
+                                && text == "$"
+                                && head >= f.close.start
+                                && head < f.close.end;
+                            inside && !skipping_inline_close
+                        }
                     }
                     || syntax
                         .inline_spans_enclosing(head, head, false)
@@ -697,6 +705,7 @@ impl EditorView {
                             s.kind == MarkdownStyle::Code
                                 && s.content.start <= head
                                 && head <= s.content.end
+                                && !(text == "`" && head == s.content.end)
                         })
             });
             let mut plan = pumice_core::plan_text_input_with(

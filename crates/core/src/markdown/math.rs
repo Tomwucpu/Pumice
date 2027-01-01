@@ -242,8 +242,8 @@ pub(super) fn prepare<'a>(
                     formula.display_body_prefix_len(prefix, body)
                 };
                 if lead < body.len() {
-                    masked[pos + lead..pos + body.len()].fill(b' ');
-                    masked[pos + lead] = b'x';
+                    // 全填占位字母，避免末尾空格被误判为行尾硬换行空白标记而隐藏公式源码。
+                    masked[pos + lead..pos + body.len()].fill(b'x');
                 }
                 pos += line.len();
             }
@@ -1243,5 +1243,28 @@ mod tests {
         let html = super::super::html::markdown_to_html(text, options);
         assert!(html.contains("<li><p>$$a + b$$</p>\n</li>"), "{html:?}");
         assert_eq!(super::super::stats::extract_visible_text(text, true, options), "a + b\n");
+    }
+
+    #[test]
+    fn nested_display_math_never_hides_body_chars_as_hard_break_marks() {
+        for src in [
+            "> $$\r\n> x+y\r\n> z+w\r\n> $$",
+            "- $$\r\n  abcdef\r\n  $$",
+            "> - $$\n>   a + b\n>   $$",
+        ] {
+            let md = Markdown::parse_with(src, MarkdownOptions::all());
+            let formula = md.math.first().expect("should parse display math");
+            let bad: Vec<_> = md
+                .markers
+                .iter()
+                .filter(|m| {
+                    m.token.start >= formula.content.start
+                        && m.token.end <= formula.content.end
+                        && m.hard_break.is_some()
+                })
+                .map(|m| (&m.token, &src[m.token.clone()]))
+                .collect();
+            assert!(bad.is_empty(), "src={src:?} unexpected marks={bad:?}");
+        }
     }
 }

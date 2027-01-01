@@ -149,64 +149,6 @@ pub fn plan_erase_with(
     }) {
         return Some(replace(emoji.range.clone(), ""));
     }
-    // 折叠边缘先删除内容中的一个完整字素，保留两端标记；
-    // 若外层包含嵌套行内样式（如 `***abc***`），向内钻取到共享同侧边缘的真实正文容器。
-    let boundary = md
-        .inline_spans
-        .iter()
-        .filter(|s| {
-            if forward {
-                s.owner.start == at
-            } else {
-                s.owner.end == at
-            }
-        })
-        .min_by_key(|s| s.owner.len());
-    if let Some(outer) = boundary {
-        let mut inner = outer;
-        while let Some(nested) = md
-            .inline_spans
-            .iter()
-            .filter(|s| {
-                s.owner.start >= inner.content.start
-                    && s.owner.end <= inner.content.end
-                    && if forward {
-                        s.owner.start == inner.content.start
-                    } else {
-                        s.owner.end == inner.content.end
-                    }
-            })
-            .min_by_key(|s| s.owner.len())
-        {
-            inner = nested;
-        }
-        let content = &text[inner.content.clone()];
-        let g = if forward {
-            content.graphemes(true).next()
-        } else {
-            content.graphemes(true).next_back()
-        };
-        let n = g.map_or(0, str::len);
-        if n == content.len() {
-            let remove = if outer.content == inner.owner
-                || (outer.content.start == inner.owner.start
-                    && outer.content.end == inner.owner.end)
-            {
-                outer.owner.clone()
-            } else {
-                inner.owner.clone()
-            };
-            return Some(replace(remove, ""));
-        }
-        let erased = if forward {
-            inner.content.start..inner.content.start + n
-        } else {
-            inner.content.end - n..inner.content.end
-        };
-        let mut p = edit(erased, "", if forward { at } else { at - n });
-        p.expand_owner = Some(outer.owner.start..outer.owner.end - n);
-        return Some(p);
-    }
     if forward {
         if !in_verbatim {
             // 0. 跨两列表间的唯一可见空段前向删除：收拢合并为同一列表并顺延重排有序编号。
@@ -1210,27 +1152,6 @@ pub fn plan_erase_with(
                 }
             }
         }
-    }
-    // 在正文内部删去最后一个字素时，两个标记要一起消失。
-    if let Some(span) = md
-        .inline_spans
-        .iter()
-        .filter(|s| {
-            if forward {
-                s.content.start == at
-            } else {
-                s.content.end == at
-            }
-        })
-        .min_by_key(|s| s.content.len())
-        && text[span.content.clone()].graphemes(true).count() == 1
-    {
-        if let Some(plan) =
-            plan_lazy_continuation_empty_erase(text, span.owner.clone(), md, opts.clone())
-        {
-            return Some(plan);
-        }
-        return Some(replace(span.owner.clone(), ""));
     }
     let n = if forward {
         after.graphemes(true).next()?

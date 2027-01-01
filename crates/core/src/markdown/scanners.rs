@@ -892,6 +892,13 @@ pub(super) fn scan_ruby_tags(text: &str, skip: &[Span], result: &mut Markdown) {
     }
 }
 
+/// 判断字符是否应在 GFM 裸 URL 扫描中终止链接（空白、定界符与常见通用/CJK/全角标点）。
+fn is_bare_url_terminator(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(ch, '<' | '>' | '"' | '\'' | '`')
+        || matches!(ch as u32, 0x2000..=0x206F | 0x3000..=0x303F | 0xFF00..=0xFFEF)
+}
+
 /// 在给定字节偏移 `i` 处识别裸链接（`http://`、`https://` 或 `mailto:<address>`），返回结束偏移。
 pub(super) fn match_bare_url_end(text: &str, i: usize) -> Option<usize> {
     let bytes = text.as_bytes();
@@ -906,7 +913,7 @@ pub(super) fn match_bare_url_end(text: &str, i: usize) -> Option<usize> {
     let mut end = i;
     while end < bytes.len() {
         let ch = text[end..].chars().next().unwrap();
-        if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\'' | '`') {
+        if is_bare_url_terminator(ch) {
             break;
         }
         end += ch.len_utf8();
@@ -1340,6 +1347,22 @@ mod tests {
         assert!(!md.styles.iter().any(|s| s.style == Style::Highlight));
         assert_eq!(md.links.len(), 1);
         assert_eq!(md.links[0].target, "https://outer.test?q=a==b");
+    }
+
+    #[test]
+    fn bare_urls_stop_at_cjk_and_fullwidth_punctuation() {
+        for (text, expected) in [
+            ("https://example.com，测试", "https://example.com"),
+            ("访问 https://example.com。或继续", "https://example.com"),
+            ("（https://example.com）", "https://example.com"),
+            ("https://example.com/path_(1).", "https://example.com/path_(1)"),
+            ("https://example.com/搜索?q=中文，更多", "https://example.com/搜索?q=中文"),
+            ("mailto:user@example.com，测试", "mailto:user@example.com"),
+        ] {
+            let md = Markdown::parse_with(text, MarkdownOptions::all());
+            assert_eq!(md.links.len(), 1, "text={text:?}");
+            assert_eq!(md.links[0].target, expected, "text={text:?}");
+        }
     }
 
     #[test]

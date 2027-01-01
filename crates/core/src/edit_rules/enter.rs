@@ -226,6 +226,28 @@ fn parse_fence_tail(rest: &str, remap_cjk: bool) -> Option<(char, usize, &str)> 
     Some((ch, count, info.trim()))
 }
 
+/// 锁定围栏/公式块时计算与下一非空行之间的分隔串：
+/// 若块与下一行同处引用内，保留共有层级的无尾随空格 `>` 分隔行，防止拆分引用块。
+fn container_sep_after(text: &str, end: usize, open_prefix: &str, nl: &str) -> String {
+    let rest = &text[end..];
+    let Some(after_nl) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')) else {
+        return String::new();
+    };
+    let next_end = after_nl.find('\n').unwrap_or(after_nl.len());
+    let next_line = after_nl[..next_end].trim_end_matches('\r');
+    if next_line.trim().is_empty() {
+        return String::new();
+    }
+    let cur_quote_depth = parse_prefix(open_prefix).map_or(0, |p| p.quote_depth());
+    if cur_quote_depth > 0 {
+        let shared = cur_quote_depth.min(crate::list::quote_depth_of(next_line));
+        if shared > 0 {
+            return format!("{nl}{}", "> ".repeat(shared).trim_end());
+        }
+    }
+    nl.to_owned()
+}
+
 /// 结合容器上下文解析待提交的代码块围栏行：
 /// 返回 `(open_prefix, body_indent, fence_char, count, lang)`。
 /// 覆盖三种形态：
@@ -822,6 +844,43 @@ pub fn plan_enter_mode(
         return replace(r, &format!("{nl}{container_prefix}{user_indent}"));
     }
 
+    // 2.1 已闭合块级数学公式正文内部（`$$...$$` / `\[...\]`）：
+    //     仅插入单个换行并保留容器前缀与用户前导缩进，避免误走段落拆行把光标放到闭合围栏前。
+    let closed_math = md.math.iter().find(|m| {
+        if m.kind != crate::MathKind::Display {
+            return false;
+        }
+        let body = super::display_math_body_range(text, m);
+        r.start >= body.start && r.end <= body.end
+    });
+    if let Some(math) = closed_math {
+        let multiline = math.open.end < math.content.start;
+        let opening_line = text[..math.open.start].rfind('\n').map_or(0, |i| i + 1);
+        let open_line_prefix = &text[opening_line..math.open.start];
+        let container_prefix: String = if multiline {
+            let prefix_len = math
+                .display_body_prefix_len(open_line_prefix, line)
+                .min(at - start);
+            text[start..start + prefix_len].to_owned()
+        } else if let Some(pre) = parse_prefix(open_line_prefix)
+            && !pre.marker.is_empty()
+        {
+            pre.item_continuation_indent(opts.indent)
+        } else {
+            open_line_prefix.to_owned()
+        };
+        let user_indent: String = if multiline {
+            let visible_start = (start + container_prefix.len()).min(at);
+            text[visible_start..at]
+                .chars()
+                .take_while(|c| matches!(c, ' ' | '\t'))
+                .collect()
+        } else {
+            String::new()
+        };
+        return replace(r, &format!("{nl}{container_prefix}{user_indent}"));
+    }
+
     // 2.5 `Ctrl+Enter`（对标 Typora 1.14.18 `pressReturn(ctrl=true)`）：
     // 列表/任务项内新建子段落（不跳出列表）；引用块内新建引用段落（不跳出引用）；普通段落按标准 `\n\n` 分段。
     if mode == EnterMode::Ctrl {
@@ -921,11 +980,7 @@ pub fn plan_enter_mode(
             };
             let open = format!("{open_prefix}{fence}{effective_lang}");
             let close = format!("{body_indent}{fence}");
-            let sep_after = if next_line_is_non_empty(text, end) {
-                nl
-            } else {
-                ""
-            };
+            let sep_after = container_sep_after(text, end, &open_prefix, nl);
             let replacement = format!("{open}{nl}{body_indent}{nl}{close}{sep_after}");
             let caret = start + open.len() + nl.len() + body_indent.len();
             return edit(start..line_raw_end, replacement, caret);
@@ -935,11 +990,7 @@ pub fn plan_enter_mode(
         if let Some((open_prefix, body_indent)) =
             parse_pending_math_in_context(text, md, start, line, &opts)
         {
-            let sep_after = if next_line_is_non_empty(text, end) {
-                nl
-            } else {
-                ""
-            };
+            let sep_after = container_sep_after(text, end, &open_prefix, nl);
             let replacement = format!("{open_prefix}$${nl}{body_indent}{nl}{body_indent}$${sep_after}");
             let caret = start + open_prefix.len() + 2 + nl.len() + body_indent.len();
             return edit(start..line_raw_end, replacement, caret);
@@ -1799,5 +1850,76 @@ mod tests {
         let spaced = "- - - -";
         let md_spaced = Markdown::parse_live(spaced, MarkdownOptions::all(), None);
         assert!(parse_list_item_hr_line(&md_spaced, 0, spaced, false).is_none());
+    }
+
+    #[test]
+    fn display_math_enter_stays_inside_body_and_preserves_container_prefix() {
+        let apply = |text: &str, caret: usize, mode: EnterMode| -> (String, usize) {
+            let md = Markdown::parse_live(text, MarkdownOptions::all(), None);
+            let plan = plan_enter_mode(text, Selection::caret(caret), &md, mode, EditOptions::default());
+            let mut out = text.to_owned();
+            out.replace_range(plan.range, &plan.replacement);
+            (out, plan.selection.head)
+        };
+
+        for (input, caret, mode, expected_out, expected_caret) in [
+            ("$$\na+b\n$$", "$$\na+b".len(), EnterMode::Normal, "$$\na+b\n\n$$", "$$\na+b\n".len()),
+            ("$$\r\na+b\r\n$$", "$$\r\na+b".len(), EnterMode::Normal, "$$\r\na+b\r\n\r\n$$", "$$\r\na+b\r\n".len()),
+            ("$$\r\n\r\n$$", "$$\r\n".len(), EnterMode::Normal, "$$\r\n\r\n\r\n$$", "$$\r\n\r\n".len()),
+            ("$$\n  a+b\n$$", "$$\n  a+b".len(), EnterMode::Normal, "$$\n  a+b\n  \n$$", "$$\n  a+b\n  ".len()),
+            ("> $$\r\n> x+y\r\n> $$", "> $$\r\n> x+y".len(), EnterMode::Normal, "> $$\r\n> x+y\r\n> \r\n> $$", "> $$\r\n> x+y\r\n> ".len()),
+            ("- $$\n  x+y\n  $$", "- $$\n  x+y".len(), EnterMode::Normal, "- $$\n  x+y\n  \n  $$", "- $$\n  x+y\n  ".len()),
+            ("> $$\r\n> \r\n> $$", "> $$\r\n> ".len(), EnterMode::Normal, "> $$\r\n> \r\n> \r\n> $$", "> $$\r\n> \r\n> ".len()),
+            ("\\[\na+b\n\\]", "\\[\na+b".len(), EnterMode::Normal, "\\[\na+b\n\n\\]", "\\[\na+b\n".len()),
+            ("$$\na+b\n$$", "$$\na+b".len(), EnterMode::Soft, "$$\na+b\n\n$$", "$$\na+b\n".len()),
+            ("$$\na+b\n$$", "$$\na+b".len(), EnterMode::Ctrl, "$$\na+b\n\n$$", "$$\na+b\n".len()),
+        ] {
+            let (out, got_caret) = apply(input, caret, mode);
+            assert_eq!(out, expected_out, "input={input:?} mode={mode:?}");
+            assert_eq!(got_caret, expected_caret, "input={input:?} mode={mode:?}");
+        }
+
+        // CRLF 公式块回车后再键入与退格均留在可编辑正文内，不再被闭合围栏锁死。
+        let (after_enter, caret1) = apply("$$\r\na+b\r\n$$", "$$\r\na+b".len(), EnterMode::Normal);
+        let mut with_c = after_enter.clone();
+        with_c.insert(caret1, 'c');
+        assert_eq!(with_c, "$$\r\na+b\r\nc\r\n$$");
+        let md_c = Markdown::parse_live(&with_c, MarkdownOptions::all(), None);
+        let bk1 = crate::edit_rules::plan_erase_with(
+            &with_c,
+            Selection::caret(caret1 + 1),
+            &md_c,
+            false,
+            EditOptions::default(),
+        )
+        .unwrap();
+        let mut after_bk1 = with_c.clone();
+        after_bk1.replace_range(bk1.range, &bk1.replacement);
+        assert_eq!(after_bk1, "$$\r\na+b\r\n\r\n$$");
+        assert_eq!(bk1.selection, Selection::caret(caret1));
+    }
+
+    #[test]
+    fn quote_fence_and_math_lock_preserve_shared_quote_separator() {
+        let apply = |text: &str, caret: usize| -> String {
+            let md = Markdown::parse_live(text, MarkdownOptions::all(), None);
+            let plan = plan_enter_with(text, Selection::caret(caret), &md, false, EditOptions::default());
+            let mut out = text.to_owned();
+            out.replace_range(plan.range, &plan.replacement);
+            out
+        };
+
+        for (input, caret, expected) in [
+            ("> ```rust\n> next", "> ```rust".len(), "> ```rust\n> \n> ```\n>\n> next"),
+            ("> ```rust\r\n> next", "> ```rust".len(), "> ```rust\r\n> \r\n> ```\r\n>\r\n> next"),
+            ("> > ```rust\n> > next", "> > ```rust".len(), "> > ```rust\n> > \n> > ```\n> >\n> > next"),
+            ("> > ```rust\n> next", "> > ```rust".len(), "> > ```rust\n> > \n> > ```\n>\n> next"),
+            ("> ```rust\noutside", "> ```rust".len(), "> ```rust\n> \n> ```\n\noutside"),
+            ("> $$\n> next", "> $$".len(), "> $$\n> \n> $$\n>\n> next"),
+            ("> $$\r\n> next", "> $$".len(), "> $$\r\n> \r\n> $$\r\n>\r\n> next"),
+            ("> $$\noutside", "> $$".len(), "> $$\n> \n> $$\n\noutside"),
+        ] {
+            assert_eq!(apply(input, caret), expected, "input={input:?}");
+        }
     }
 }

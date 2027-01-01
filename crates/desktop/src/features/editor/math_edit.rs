@@ -607,34 +607,33 @@ impl EditorView {
                 self.math.edit = Some((MathKind::Display, formula.range.start));
                 self.editor.move_to(target, false);
                 cx.notify();
-            } else {
-                self.insert(self.newline(), cx);
+                return true;
             }
-            return true;
+            // 正文内部交回 `handle_enter` → `plan_enter_with`，统一保留容器前缀与缩进。
+            return false;
         }
         let doc = &self.editor.doc;
         let line = doc.line_at(head);
         let start = doc.line_start(line);
         let end = doc.line_end(line);
-        if self.editor.selection.range().is_empty()
-            && head == end
-            && self
+        let in_literal = self.editor.parsed.code_block_at(head).is_some()
+            || self
                 .editor
                 .parsed
                 .code_block_at(head.saturating_sub(1))
-                .is_none()
-        {
+                .is_some()
+            || self
+                .editor
+                .parsed
+                .front_matter
+                .as_ref()
+                .is_some_and(|r| r.contains(&head))
+            || self.editor.parsed.html_block_at(head).is_some();
+        if self.editor.selection.range().is_empty() && head == end && !in_literal {
             let line_text = doc.slice(start..end);
-            match line_text.trim() {
-                "$$" => {
-                    self.insert_math_block_with_delim(Some(start..end), "$$", "$$", cx);
-                    return true;
-                }
-                "\\[" => {
-                    self.insert_math_block_with_delim(Some(start..end), "\\[", "\\]", cx);
-                    return true;
-                }
-                _ => {}
+            if line_text.trim() == "\\[" {
+                self.insert_math_block_with_delim(Some(start..end), "\\[", "\\]", cx);
+                return true;
             }
         }
         false

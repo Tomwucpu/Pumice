@@ -268,6 +268,9 @@ impl EditorView {
                 }
             }
         }
+        let was_in_display_math = self
+            .math_at(head)
+            .is_some_and(|f| f.kind == pumice_core::MathKind::Display);
         let text = self.editor.doc.snapshot().to_string();
         let plan = pumice_core::plan_enter_with(
             &text,
@@ -277,6 +280,19 @@ impl EditorView {
             self.effective_edit_options(),
         );
         self.apply_plan(plan, cx);
+        // 锁定新建块级公式（`$$` / `- $$` / `> $$` / `  $$` / ```` ```math ````）后自动打开源码编辑态。
+        if !was_in_display_math
+            && let Some(formula) = self.math_at(self.editor.selection.head)
+            && formula.kind == pumice_core::MathKind::Display
+        {
+            self.math.edit = Some((pumice_core::MathKind::Display, formula.range.start));
+            self.diagram.edit = None;
+            self.sync_source_reveals_for(
+                super::super::source_reveal::RevealKind::Math,
+                Some(formula.range.start),
+            );
+            cx.notify();
+        }
     }
 
     /// 引用链接/脚注定义内按 `Tab`/`Shift+Tab` 在字段间跳转并选中目标字段（对齐 Typora）。

@@ -23,16 +23,31 @@ fn empty_pairs_and_typing_markdown() {
 }
 
 #[test]
-fn boundaries_preserve_delimiters_and_delete_a_grapheme() {
-    for (s, pos, forward, expected) in [
-        ("**a👩‍💻**", "**a👩‍💻**".len(), false, "**a**"),
-        ("**好**", 0, true, ""),
-        ("<u>字x</u>", 0, true, "<u>x</u>"),
+fn inline_boundaries_and_empty_content_erase_char_by_char() {
+    for (s, pos, forward, expected, caret) in [
+        ("**a👩‍💻**", "**a👩‍💻**".len(), false, "**a👩‍💻*", "**a👩‍💻*".len()),
+        ("**好**", 0, true, "*好**", 0),
+        ("<u>字x</u>", 0, true, "u>字x</u>", 0),
+        ("[a](https://x.io)", "[a](https://x.io)".len(), false, "[a](https://x.io", "[a](https://x.io".len()),
+        ("`code`", "`code`".len(), false, "`code", "`code".len()),
+        ("**字**", "**字".len(), false, "****", 2),
+        ("**字**", 2, true, "****", 2),
+        ("<u>字</u>", "<u>字".len(), false, "<u></u>", 3),
+        ("[a](https://x.io)", 2, false, "[](https://x.io)", 1),
     ] {
-        let plan = plan_erase(s, Selection::caret(pos), &Markdown::parse(s), forward).unwrap();
+        let plan = plan_erase_with(
+            s,
+            Selection::caret(pos),
+            &Markdown::parse(s),
+            forward,
+            EditOptions::default(),
+        )
+        .unwrap();
         let mut result = s.to_owned();
         result.replace_range(plan.range, &plan.replacement);
-        assert_eq!(result, expected);
+        assert_eq!(result, expected, "{s} pos={pos} fwd={forward}");
+        assert_eq!(plan.selection, Selection::caret(caret), "{s} pos={pos} fwd={forward}");
+        assert!(plan.expand_owner.is_none());
     }
 }
 #[test]
@@ -127,13 +142,19 @@ fn empty_pairs_survive_focus_and_interactive_erasure() {
         assert!(md.empty_pairs.contains(&(0..text.len())));
         assert!(!md.styles.iter().any(|s| s.style == Style::Rule));
     }
+    // 默认关闭 Markdown 自动配对时，在内容内部删掉最后一个字素保留空定界符。
     let md = Markdown::parse("**字**");
-    assert_eq!(
-        plan_backspace("**字**", Selection::caret(5), &md)
-            .unwrap()
-            .range,
-        0..7
-    );
+    let plan = plan_erase_with(
+        "**字**",
+        Selection::caret(5),
+        &md,
+        false,
+        EditOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(plan.range, 2..5);
+    assert_eq!(plan.replacement, "");
+    assert_eq!(plan.selection, Selection::caret(2));
 }
 #[test]
 fn block_tree_recognizes_cards_and_splits_fenced_code() {
@@ -258,11 +279,11 @@ fn inline_extended_formats_toggle_clear_and_erase_nested_boundaries() {
     hi.replace_range(p.range, &p.replacement);
     assert_eq!(hi, "重点");
 
-    // 嵌套粗斜体末尾退格应删除内容末字素，不破坏内层定界符。
+    // 嵌套粗斜体末尾退格按字符流先删闭合标记 `*`。
     let mut bold_em = "***abc***".to_owned();
     let p = plan_erase(&bold_em, Selection::caret(bold_em.len()), &Markdown::parse(&bold_em), false).unwrap();
     bold_em.replace_range(p.range, &p.replacement);
-    assert_eq!(bold_em, "***ab***");
+    assert_eq!(bold_em, "***abc**");
 }
 
 #[test]
@@ -419,6 +440,32 @@ fn context_aware_auto_pairing_and_cjk_remap() {
     assert_eq!((b1.as_str(), bc1), ("**", 1));
     let (b2, bc2) = apply_in(&b1, bc1, "*", &md_opts);
     assert_eq!((b2.as_str(), bc2), ("****", 2));
+
+    // 开启 Markdown 自动配对时，手打闭合 `**` 必须右跳过而非升级为 `****`；
+    // 紧接已闭合的 `**a**` 再输 `**` 仍应正常升级。
+    for (prefix, want_mid, want_end) in [("", "**ab**", "**ab**"), ("这是", "这是**重点**", "这是**重点**")] {
+        let mut s = String::new();
+        let mut c = 0usize;
+        for ch in prefix.chars() {
+            let mut buf = [0u8; 4];
+            (s, c) = apply_in(&s, c, ch.encode_utf8(&mut buf), &md_opts);
+        }
+        (s, c) = apply_in(&s, c, "*", &md_opts);
+        (s, c) = apply_in(&s, c, "*", &md_opts);
+        let body = if prefix.is_empty() { "ab" } else { "重点" };
+        for ch in body.chars() {
+            let mut buf = [0u8; 4];
+            (s, c) = apply_in(&s, c, ch.encode_utf8(&mut buf), &md_opts);
+        }
+        (s, c) = apply_in(&s, c, "*", &md_opts);
+        assert_eq!(s, want_mid, "prefix={prefix:?} first closing *");
+        (s, c) = apply_in(&s, c, "*", &md_opts);
+        assert_eq!((s.as_str(), c), (want_end, want_end.len()), "prefix={prefix:?} second closing *");
+        (s, _) = apply_in(&s, c, "c", &md_opts);
+        assert_eq!(s, format!("{want_end}c"));
+    }
+    let (after_closed, ac_c) = apply_in("**a**这是**", "**a**这是*".len(), "*", &md_opts);
+    assert_eq!((after_closed.as_str(), ac_c), ("**a**这是****", "**a**这是**".len()));
 
     // 中文标点空格规范化与成对退格。
     let (out, _) = apply_in("》", "》".len(), " ", &default_opts);

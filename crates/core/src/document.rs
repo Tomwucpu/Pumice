@@ -1,7 +1,40 @@
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 pub use ropey::Rope;
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete};
+
+/// 连续输入/删除合并为单条撤销记录的最大时间间隔。
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(800);
+/// 单次可参与合并的纯插入字符上限（覆盖单键输入与常见中文 IME 词组上屏，大段粘贴独立成步）。
+const MAX_COALESCE_INSERT_CHARS: usize = 16;
+/// 单次可参与合并的纯删除字符上限（覆盖单字素/短 Emoji 删除）。
+const MAX_COALESCE_DELETE_CHARS: usize = 4;
+/// 撤销栈上限，防止超长编辑会话内存无限增长。
+const MAX_UNDO_ENTRIES: usize = 1000;
+
+fn is_undo_break_punct(ch: char) -> bool {
+    matches!(ch, '，' | '。' | '；' | '：' | '！' | '？' | '、')
+}
+
+fn is_single_line_chunk(s: &str, max_chars: usize) -> bool {
+    !s.is_empty() && !s.contains(['\r', '\n']) && s.chars().count() <= max_chars
+}
+
+/// 判断相邻两次纯插入是否应合并为同一撤销组（遇空白/中文句读后的新词开新组）。
+fn should_break_insert_group(prev_inserted: &str, next_inserted: &str) -> bool {
+    let Some(prev_last) = prev_inserted.chars().next_back() else {
+        return false;
+    };
+    let Some(next_first) = next_inserted.chars().next() else {
+        return false;
+    };
+    (prev_last.is_whitespace() && !next_first.is_whitespace())
+        || (is_undo_break_punct(prev_last)
+            && !next_first.is_whitespace()
+            && !is_undo_break_punct(next_first))
+}
 
 /// Unicode 定义的行终止符，`ropey` 的行切片会把它们带在末尾。
 fn is_line_ending(ch: char) -> bool {
@@ -157,6 +190,7 @@ struct Edit {
     after: Selection,
     before_state: u64,
     after_state: u64,
+    timestamp: Instant,
 }
 
 /// 对应当前文档历史中的一个文本状态，可在异步保存完成后确认。
@@ -170,6 +204,8 @@ pub struct Document {
     revision: u64,
     state: u64,
     saved_state: Option<u64>,
+    saved_barrier: AtomicU64,
+    undo_sealed: bool,
 }
 
 impl Document {
@@ -181,6 +217,8 @@ impl Document {
             revision: 0,
             state: 0,
             saved_state: Some(0),
+            saved_barrier: AtomicU64::new(u64::MAX),
+            undo_sealed: false,
         }
     }
 
@@ -220,10 +258,14 @@ impl Document {
         self.mark_saved_at(self.save_point());
     }
     pub fn save_point(&self) -> DocumentSavePoint {
+        self.saved_barrier.store(self.state, Ordering::Relaxed);
         DocumentSavePoint(self.state)
     }
     pub fn mark_saved_at(&mut self, point: DocumentSavePoint) {
         self.saved_state = Some(point.0);
+        if self.state == point.0 {
+            self.undo_sealed = true;
+        }
     }
     pub fn mark_recovered(&mut self) {
         self.saved_state = None;
@@ -338,6 +380,17 @@ impl Document {
         before: Selection,
         after: Selection,
     ) {
+        self.edit_at(range, inserted, before, after, Instant::now());
+    }
+
+    fn edit_at(
+        &mut self,
+        range: Range<usize>,
+        inserted: &str,
+        before: Selection,
+        after: Selection,
+        now: Instant,
+    ) {
         let removed = self.slice(range.clone());
         if removed == inserted {
             return;
@@ -346,15 +399,83 @@ impl Document {
         let before_state = self.state;
         self.replace_bytes(range, inserted);
         self.state = self.revision;
-        self.undo.push(Edit {
-            start,
-            removed,
-            inserted: inserted.into(),
-            before,
-            after,
-            before_state,
-            after_state: self.state,
-        });
+        let barrier = self.saved_barrier.load(Ordering::Relaxed);
+        let merged = !self.undo_sealed
+            && self.redo.is_empty()
+            && self.undo.last_mut().is_some_and(|prev| {
+                if prev.after != before
+                    || prev.before.anchor != prev.before.head
+                    || now.saturating_duration_since(prev.timestamp) > UNDO_COALESCE_WINDOW
+                    || self.saved_state == Some(prev.after_state)
+                    || prev.after_state == barrier
+                {
+                    return false;
+                }
+                // 1. 连续纯插入合并（要求光标紧跟上次插入末尾，自动配对括号等不合并）。
+                if prev.removed.is_empty()
+                    && removed.is_empty()
+                    && is_single_line_chunk(&prev.inserted, usize::MAX)
+                    && is_single_line_chunk(inserted, MAX_COALESCE_INSERT_CHARS)
+                    && prev.start + prev.inserted.len() == start
+                    && prev.after == Selection::caret(start)
+                    && !should_break_insert_group(&prev.inserted, inserted)
+                {
+                    prev.inserted.push_str(inserted);
+                    prev.after = after;
+                    prev.after_state = self.state;
+                    prev.timestamp = now;
+                    return true;
+                }
+                // 2. 连续纯删除合并（退格向前吞并与 Delete 原地向后吞并严格区分）。
+                if prev.inserted.is_empty()
+                    && inserted.is_empty()
+                    && !prev.removed.is_empty()
+                    && is_single_line_chunk(removed.as_str(), MAX_COALESCE_DELETE_CHARS)
+                    && is_single_line_chunk(&prev.removed, usize::MAX)
+                    && after == Selection::caret(start)
+                {
+                    if prev.before == Selection::caret(prev.start + prev.removed.len())
+                        && before == Selection::caret(start + removed.len())
+                        && start + removed.len() == prev.start
+                    {
+                        let mut combined = removed.clone();
+                        combined.push_str(&prev.removed);
+                        prev.start = start;
+                        prev.removed = combined;
+                        prev.after = after;
+                        prev.after_state = self.state;
+                        prev.timestamp = now;
+                        return true;
+                    }
+                    if prev.before == Selection::caret(prev.start)
+                        && before == Selection::caret(start)
+                        && start == prev.start
+                    {
+                        prev.removed.push_str(&removed);
+                        prev.after = after;
+                        prev.after_state = self.state;
+                        prev.timestamp = now;
+                        return true;
+                    }
+                }
+                false
+            });
+        if !merged {
+            if self.undo.len() >= MAX_UNDO_ENTRIES {
+                self.undo.remove(0);
+            }
+            self.undo.push(Edit {
+                start,
+                removed,
+                inserted: inserted.into(),
+                before,
+                after,
+                before_state,
+                after_state: self.state,
+                timestamp: now,
+            });
+        }
+        self.undo_sealed = false;
         self.redo.clear();
     }
 
@@ -399,6 +520,7 @@ impl Document {
         let inserted_single_line = !edit.removed.contains('\n') && !edit.removed.contains('\r');
         self.replace_bytes(range.clone(), &edit.removed);
         self.state = edit.before_state;
+        self.undo_sealed = true;
         let selection = edit.before;
         self.redo.push(edit);
         Some(HistoryChange {
@@ -416,6 +538,7 @@ impl Document {
         let inserted_single_line = !edit.inserted.contains('\n') && !edit.inserted.contains('\r');
         self.replace_bytes(range.clone(), &edit.inserted);
         self.state = edit.after_state;
+        self.undo_sealed = true;
         let selection = edit.after;
         self.undo.push(edit);
         Some(HistoryChange {
@@ -516,5 +639,115 @@ mod tests {
         assert!(doc.is_dirty());
         doc.redo().unwrap();
         assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn typing_coalesces_within_window_and_breaks_on_word_punctuation_or_pause() {
+        let t0 = Instant::now();
+        let mut doc = Document::new("");
+        let mut pos = 0usize;
+        for (i, ch) in "hello world".chars().enumerate() {
+            let s = ch.to_string();
+            let next = pos + s.len();
+            doc.edit_at(
+                pos..pos,
+                &s,
+                Selection::caret(pos),
+                Selection::caret(next),
+                t0 + Duration::from_millis((i as u64) * 50),
+            );
+            pos = next;
+        }
+        assert_eq!(doc.undo().unwrap(), Selection::caret("hello ".len()));
+        assert_eq!(doc.snapshot().to_string(), "hello ");
+        assert_eq!(doc.undo().unwrap(), Selection::caret(0));
+        assert_eq!(doc.snapshot().to_string(), "");
+
+        // 中文 IME 分词上屏：句中连续词合并，中文逗号后开新组。
+        let t1 = t0 + Duration::from_secs(2);
+        doc.edit_at(0..0, "你好", Selection::caret(0), Selection::caret(6), t1);
+        doc.edit_at(6..6, "，", Selection::caret(6), Selection::caret(9), t1 + Duration::from_millis(80));
+        doc.edit_at(9..9, "世界", Selection::caret(9), Selection::caret(15), t1 + Duration::from_millis(160));
+        // 超过时间窗后即使同词也拆成独立撤销步。
+        doc.edit_at(15..15, "啊", Selection::caret(15), Selection::caret(18), t1 + Duration::from_millis(1200));
+        assert_eq!(doc.undo().unwrap(), Selection::caret(15));
+        assert_eq!(doc.snapshot().to_string(), "你好，世界");
+        assert_eq!(doc.undo().unwrap(), Selection::caret(9));
+        assert_eq!(doc.snapshot().to_string(), "你好，");
+        assert_eq!(doc.undo().unwrap(), Selection::caret(0));
+        assert_eq!(doc.snapshot().to_string(), "");
+    }
+
+    #[test]
+    fn backspace_and_forward_delete_coalesce_separately() {
+        let t0 = Instant::now();
+        let mut doc = Document::new("abcd");
+        doc.edit_at(3..4, "", Selection::caret(4), Selection::caret(3), t0);
+        doc.edit_at(2..3, "", Selection::caret(3), Selection::caret(2), t0 + Duration::from_millis(60));
+        assert_eq!(doc.snapshot().to_string(), "ab");
+        assert_eq!(doc.undo().unwrap(), Selection::caret(4));
+        assert_eq!(doc.snapshot().to_string(), "abcd");
+        assert_eq!(doc.redo().unwrap(), Selection::caret(2));
+        assert_eq!(doc.snapshot().to_string(), "ab");
+
+        let t1 = t0 + Duration::from_secs(2);
+        let mut doc2 = Document::new("abcd");
+        doc2.edit_at(0..1, "", Selection::caret(0), Selection::caret(0), t1);
+        doc2.edit_at(0..1, "", Selection::caret(0), Selection::caret(0), t1 + Duration::from_millis(60));
+        assert_eq!(doc2.snapshot().to_string(), "cd");
+        assert_eq!(doc2.undo().unwrap(), Selection::caret(0));
+        assert_eq!(doc2.snapshot().to_string(), "abcd");
+        assert_eq!(doc2.redo().unwrap(), Selection::caret(0));
+        assert_eq!(doc2.snapshot().to_string(), "cd");
+
+        // 退格与前向 Delete 混用不合并。
+        let t2 = t0 + Duration::from_secs(4);
+        let mut doc3 = Document::new("abcd");
+        doc3.edit_at(1..2, "", Selection::caret(2), Selection::caret(1), t2);
+        doc3.edit_at(1..2, "", Selection::caret(1), Selection::caret(1), t2 + Duration::from_millis(40));
+        assert_eq!(doc3.snapshot().to_string(), "ad");
+        assert_eq!(doc3.undo().unwrap(), Selection::caret(1));
+        assert_eq!(doc3.snapshot().to_string(), "acd");
+        assert_eq!(doc3.undo().unwrap(), Selection::caret(2));
+        assert_eq!(doc3.snapshot().to_string(), "abcd");
+    }
+
+    #[test]
+    fn coalescing_respects_save_points_cursor_moves_newlines_and_auto_pairs() {
+        let t0 = Instant::now();
+        let mut doc = Document::new("");
+        doc.edit_at(0..0, "a", Selection::caret(0), Selection::caret(1), t0);
+        let saved = doc.save_point();
+        doc.edit_at(1..1, "b", Selection::caret(1), Selection::caret(2), t0 + Duration::from_millis(50));
+        doc.mark_saved_at(saved);
+        assert!(doc.is_dirty());
+        assert_eq!(doc.undo().unwrap(), Selection::caret(1));
+        assert_eq!(doc.snapshot().to_string(), "a");
+        assert!(!doc.is_dirty());
+
+        // 换行与自动配对括号不与后续输入合并。
+        let t1 = t0 + Duration::from_secs(2);
+        let mut doc2 = Document::new("");
+        doc2.edit_at(0..0, "x", Selection::caret(0), Selection::caret(1), t1);
+        doc2.edit_at(1..1, "\n", Selection::caret(1), Selection::caret(2), t1 + Duration::from_millis(40));
+        doc2.edit_at(2..2, "()", Selection::caret(2), Selection::caret(3), t1 + Duration::from_millis(80));
+        doc2.edit_at(3..3, "y", Selection::caret(3), Selection::caret(4), t1 + Duration::from_millis(120));
+        assert_eq!(doc2.snapshot().to_string(), "x\n(y)");
+        assert_eq!(doc2.undo().unwrap(), Selection::caret(3));
+        assert_eq!(doc2.snapshot().to_string(), "x\n()");
+        assert_eq!(doc2.undo().unwrap(), Selection::caret(2));
+        assert_eq!(doc2.snapshot().to_string(), "x\n");
+        assert_eq!(doc2.undo().unwrap(), Selection::caret(1));
+        assert_eq!(doc2.snapshot().to_string(), "x");
+
+        // 光标跳转打断合并。
+        let t2 = t0 + Duration::from_secs(4);
+        let mut doc3 = Document::new("ab");
+        doc3.edit_at(0..0, "1", Selection::caret(0), Selection::caret(1), t2);
+        doc3.edit_at(3..3, "2", Selection::caret(3), Selection::caret(4), t2 + Duration::from_millis(40));
+        assert_eq!(doc3.undo().unwrap(), Selection::caret(3));
+        assert_eq!(doc3.snapshot().to_string(), "1ab");
+        assert_eq!(doc3.undo().unwrap(), Selection::caret(0));
+        assert_eq!(doc3.snapshot().to_string(), "ab");
     }
 }

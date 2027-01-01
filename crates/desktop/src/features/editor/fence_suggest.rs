@@ -242,16 +242,29 @@ impl EditorView {
             let nl = self.newline();
             let open = format!("{open_prefix}{fence_token}{lang}");
             let close = format!("{body_indent}{fence_token}");
-            let next_non_empty = {
+            let sep_after = {
                 let doc = &self.editor.doc;
                 let cur_line = doc.line_at(line_range.start);
-                cur_line + 1 < doc.line_count()
-                    && !doc
-                        .slice(doc.line_start(cur_line + 1)..doc.line_end(cur_line + 1))
-                        .trim()
-                        .is_empty()
+                if cur_line + 1 < doc.line_count() {
+                    let next_line =
+                        doc.slice(doc.line_start(cur_line + 1)..doc.line_end(cur_line + 1));
+                    if next_line.trim().is_empty() {
+                        String::new()
+                    } else {
+                        let cur_quote_depth =
+                            pumice_core::parse_prefix(&open_prefix).map_or(0, |p| p.quote_depth());
+                        let shared =
+                            cur_quote_depth.min(pumice_core::list::quote_depth_of(&next_line));
+                        if shared > 0 {
+                            format!("{nl}{}", "> ".repeat(shared).trim_end())
+                        } else {
+                            nl.to_owned()
+                        }
+                    }
+                } else {
+                    String::new()
+                }
             };
-            let sep_after = if next_non_empty { nl } else { "" };
             let replacement = format!("{open}{nl}{body_indent}{nl}{close}{sep_after}");
             let caret = line_range.start + open.len() + nl.len() + body_indent.len();
             self.suggest.fence.clear();
