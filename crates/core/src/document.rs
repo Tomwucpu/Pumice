@@ -411,13 +411,14 @@ impl Document {
                 {
                     return false;
                 }
-                // 1. 连续纯插入合并（要求光标紧跟上次插入末尾，自动配对括号等不合并）。
+                // 1. 两次插入后光标都须紧跟插入末尾，自动配对括号单独撤销。
                 if prev.removed.is_empty()
                     && removed.is_empty()
                     && is_single_line_chunk(&prev.inserted, usize::MAX)
                     && is_single_line_chunk(inserted, MAX_COALESCE_INSERT_CHARS)
                     && prev.start + prev.inserted.len() == start
                     && prev.after == Selection::caret(start)
+                    && after == Selection::caret(start + inserted.len())
                     && !should_break_insert_group(&prev.inserted, inserted)
                 {
                     prev.inserted.push_str(inserted);
@@ -675,6 +676,22 @@ mod tests {
         assert_eq!(doc.undo().unwrap(), Selection::caret(9));
         assert_eq!(doc.snapshot().to_string(), "你好，");
         assert_eq!(doc.undo().unwrap(), Selection::caret(0));
+        assert_eq!(doc.snapshot().to_string(), "");
+    }
+
+    #[test]
+    fn auto_pair_is_a_separate_undo_step_from_typing_on_each_side() {
+        let mut doc = Document::new("");
+        let now = Instant::now();
+        doc.edit_at(0..0, "x", Selection::caret(0), Selection::caret(1), now);
+        doc.edit_at(1..1, "()", Selection::caret(1), Selection::caret(2), now);
+        doc.edit_at(2..2, "y", Selection::caret(2), Selection::caret(3), now);
+
+        assert_eq!(doc.undo(), Some(Selection::caret(2)));
+        assert_eq!(doc.snapshot().to_string(), "x()");
+        assert_eq!(doc.undo(), Some(Selection::caret(1)));
+        assert_eq!(doc.snapshot().to_string(), "x");
+        assert_eq!(doc.undo(), Some(Selection::caret(0)));
         assert_eq!(doc.snapshot().to_string(), "");
     }
 

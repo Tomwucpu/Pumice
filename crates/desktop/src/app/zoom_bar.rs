@@ -5,7 +5,7 @@ use std::time::Duration;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, InteractiveElement, IntoElement,
     MouseButton, ParentElement, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    Task, Window, div, px, transparent_black,
+    Task, WeakFocusHandle, Window, div, px, transparent_black,
 };
 use pumice_core::Alignment;
 use pumice_storage::{
@@ -76,6 +76,7 @@ pub(crate) fn zoom_button_states(factor: f32) -> (bool, bool, bool) {
 
 struct ZoomPercentEdit {
     field: Entity<Field>,
+    previous_focus: Option<WeakFocusHandle>,
     _filter_sub: Subscription,
     _blur_sub: Subscription,
 }
@@ -147,6 +148,7 @@ impl ZoomBarState {
         if self.editing.is_some() {
             return;
         }
+        let previous_focus = window.focused(cx).map(|focus| focus.downgrade());
         let theme = *cx.theme();
         let initial = current_pct.to_string();
         let field = cx.new(|cx| {
@@ -175,6 +177,7 @@ impl ZoomBarState {
         field.update(cx, |field, cx| field.select_all(cx));
         self.editing = Some(ZoomPercentEdit {
             field,
+            previous_focus,
             _filter_sub: filter_sub,
             _blur_sub: blur_sub,
         });
@@ -197,26 +200,45 @@ impl ZoomBarState {
     }
 
     /// 提交内联编辑并释放输入框，返回解析后的目标缩放倍率（非法或空串返回 `None`）。
-    pub fn commit_edit(&mut self, cx: &mut Context<Workspace>) -> Option<f32> {
-        let edit = self.editing.take()?;
-        let text = edit.field.read(cx).text();
-        // 先释放输入框与失焦订阅，避免回焦触发重入。
-        drop(edit);
-        let parsed = parse_zoom_percent(&text);
-        self.refresh_timer(cx);
-        cx.notify();
-        parsed
+    pub fn commit_edit(
+        &mut self,
+        window: &mut Window,
+        restore_focus: bool,
+        cx: &mut Context<Workspace>,
+    ) -> Option<f32> {
+        let text = self.end_edit(window, restore_focus, cx)?;
+        parse_zoom_percent(&text)
     }
 
     /// 取消内联编辑并丢弃未提交输入。
-    pub fn cancel_edit(&mut self, cx: &mut Context<Workspace>) -> bool {
-        let Some(edit) = self.editing.take() else {
-            return false;
-        };
+    pub fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
+        self.end_edit(window, true, cx);
+    }
+
+    fn end_edit(
+        &mut self,
+        window: &mut Window,
+        restore_focus: bool,
+        cx: &mut Context<Workspace>,
+    ) -> Option<String> {
+        let edit = self.editing.take()?;
+        let text = edit.field.read(cx).text();
+        let previous_focus = edit
+            .previous_focus
+            .as_ref()
+            .and_then(WeakFocusHandle::upgrade);
+        // 先释放输入框与失焦订阅，避免回焦触发重入。
         drop(edit);
+        if restore_focus {
+            if let Some(focus) = previous_focus {
+                focus.focus(window);
+            } else {
+                window.blur();
+            }
+        }
         self.refresh_timer(cx);
         cx.notify();
-        true
+        Some(text)
     }
 
     /// 收起缩放胶囊并清理悬停、编辑与计时状态。

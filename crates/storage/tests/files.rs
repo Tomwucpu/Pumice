@@ -318,6 +318,138 @@ fn format_image_reference_matches_typora_resolve_image_path() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn unc_images_prefer_relative_paths_within_the_same_share() {
+    let doc = Path::new(r"\\fileserver\share\docs\note.md");
+    let child = Path::new(r"\\fileserver\share\docs\assets\cover.png");
+    let sibling = Path::new(r"\\?\UNC\FILESERVER\SHARE\assets\cover.png");
+    let settings = ImageSettings::default();
+
+    assert_eq!(
+        format_image_reference(Some(doc), child, &settings).unwrap(),
+        "./assets/cover.png"
+    );
+    assert_eq!(
+        format_image_reference(Some(doc), sibling, &settings).unwrap(),
+        "../assets/cover.png"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn absolute_unc_image_references_round_trip_as_file_uris() {
+    let local_doc = Path::new(r"E:\notes\note.md");
+    let other_share_doc = Path::new(r"\\localhost\other-share\note.md");
+    let same_share_doc = Path::new(r"\\localhost\pumice-test-share\note.md");
+    let image = Path::new(r"\\localhost\pumice-test-share\图 1#2%.png");
+    let expected = "file://localhost/pumice-test-share/%E5%9B%BE%201%232%25.png";
+    let mut settings = ImageSettings::default();
+
+    // 本地文档、跨共享、未保存及 YAML 指定异盘根目录时都需要绝对引用。
+    for auto_escape_url in [false, true] {
+        settings.auto_escape_url = auto_escape_url;
+        for doc in [Some(local_doc), Some(other_share_doc), None] {
+            assert_eq!(
+                format_image_reference(doc, image, &settings).unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            format_image_reference_with_yaml(
+                Some(same_share_doc),
+                Some("typora-root-url: 'E:/site'"),
+                image,
+                &settings,
+            )
+            .unwrap(),
+            expected
+        );
+    }
+
+    settings.prefer_relative_path = false;
+    for unc in [
+        image,
+        Path::new(r"//localhost/pumice-test-share/图 1#2%.png"),
+        Path::new(r"\\?\UNC\localhost\pumice-test-share\图 1#2%.png"),
+    ] {
+        assert_eq!(
+            format_image_reference(Some(same_share_doc), unc, &settings).unwrap(),
+            expected
+        );
+    }
+
+    let markdown = format!("![图片]({})", format_image_markdown_destination(expected));
+    let parsed = pumice_core::Markdown::parse(&markdown);
+    assert_eq!(
+        resolve_picture_source(Some(local_doc), None, &parsed.pictures[0].target),
+        Some(ResolvedPicture::Local(image.to_path_buf()))
+    );
+
+    // 保留 localhost 盘符路径和协议相对网络图片的原有解析规则。
+    assert_eq!(
+        parse_file_uri_path("file://localhost/E:/notes/photo.png"),
+        Some(Path::new(r"E:\notes\photo.png").to_path_buf())
+    );
+    assert_eq!(
+        resolve_picture_source(Some(local_doc), None, "//cdn.example.com/photo.png"),
+        Some(ResolvedPicture::Remote(
+            "https://cdn.example.com/photo.png".into()
+        ))
+    );
+}
+
+#[test]
+fn concurrent_picture_imports_keep_their_own_bytes() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_dir = temp.path().join("source");
+    let target_dir = temp.path().join("assets");
+    fs::create_dir(&source_dir).unwrap();
+    let source = source_dir.join("photo.png");
+    let copy_bytes = vec![1; 1024 * 1024];
+    let download_bytes = vec![2; 1024 * 1024];
+    fs::write(&source, &copy_bytes).unwrap();
+    let existing_path = target_dir.join("existing.png");
+    fs::create_dir(&target_dir).unwrap();
+    fs::write(&existing_path, "已有图片").unwrap();
+    let ready = std::sync::Barrier::new(2);
+    let settings = ImageSettings::default();
+
+    let (copied, downloaded) = std::thread::scope(|scope| {
+        let copied = scope.spawn(|| {
+            ready.wait();
+            copy_image_typora(&source, &target_dir, None, "", &settings)
+                .unwrap()
+                .0
+        });
+        let downloaded = scope.spawn(|| {
+            ready.wait();
+            save_bytes_image_typora(&download_bytes, "photo.png", &target_dir, None, "", &settings)
+                .unwrap()
+                .0
+        });
+        (copied.join().unwrap(), downloaded.join().unwrap())
+    });
+
+    assert_ne!(copied, downloaded);
+    assert_eq!(fs::read(copied).unwrap(), copy_bytes);
+    assert_eq!(fs::read(downloaded).unwrap(), download_bytes);
+    let (new_path, _) =
+        save_bytes_image_typora("新图片".as_bytes(), "existing.png", &target_dir, None, "", &settings)
+            .unwrap();
+    assert_ne!(new_path, existing_path);
+    assert_eq!(fs::read(existing_path).unwrap(), "已有图片".as_bytes());
+
+    // 同名目录也是已占用的名称，导入仍应换名完成。
+    let occupied = target_dir.join("directory.png");
+    fs::create_dir(&occupied).unwrap();
+    let (new_path, _) =
+        save_bytes_image_typora(b"image", "directory.png", &target_dir, None, "", &settings)
+            .unwrap();
+    assert_ne!(new_path, occupied);
+    assert!(occupied.is_dir());
+}
+
 #[test]
 fn typora_naming_alt_copy_and_fixed_dir_resolution() {
     let temp = tempfile::tempdir().unwrap();

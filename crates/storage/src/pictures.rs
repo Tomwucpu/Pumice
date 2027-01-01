@@ -3,7 +3,7 @@
 
 use std::{
     env, fs,
-    io::Write,
+    io::{self, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -362,6 +362,21 @@ fn is_unc_path(target: &str) -> bool {
     target.starts_with(r"\\")
 }
 
+#[cfg(windows)]
+fn windows_unc_share(path: &Path) -> Option<(&std::ffi::OsStr, &std::ffi::OsStr)> {
+    use std::path::Prefix;
+
+    match path.components().next()? {
+        Component::Prefix(prefix) => match prefix.kind() {
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                Some((server, share))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
     text.get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
@@ -641,7 +656,10 @@ pub fn parse_file_uri_path(target: &str) -> Option<PathBuf> {
             if local.starts_with('/') && is_windows_drive_path(&local[1..]) {
                 local = &local[1..];
             }
-            return resolve_local_variants(None, local);
+            // localhost 带盘符时是本机绝对路径，其余名称在 Windows 下属于本机共享。
+            if !cfg!(windows) || is_windows_drive_path(local) {
+                return resolve_local_variants(None, local);
+            }
         }
         if is_windows_drive_path(after_double) {
             return resolve_local_variants(None, after_double);
@@ -752,6 +770,22 @@ fn relative_segments_from_dir(base_dir: &Path, target: &Path) -> Option<Vec<Stri
     };
     let mut base = base_path.components().peekable();
     let mut target = target_path.components().peekable();
+
+    #[cfg(windows)]
+    if let (Some((base_server, base_share)), Some((target_server, target_share))) = (
+        windows_unc_share(&base_path),
+        windows_unc_share(&target_path),
+    ) {
+        // 普通 UNC 与扩展长度 UNC 可以指向同一个共享目录。
+        if !base_server.eq_ignore_ascii_case(target_server)
+            || !base_share.eq_ignore_ascii_case(target_share)
+        {
+            return None;
+        }
+        base.next();
+        target.next();
+    }
+
     if !matches!((base.peek(), target.peek()), (Some(a), Some(b)) if same_root(*a, *b)) {
         return None;
     }
@@ -801,9 +835,14 @@ pub fn escape_image_url(text: &str) -> String {
     out
 }
 
-/// 跨盘符或需要正斜杠归一化时的绝对路径输出（复刻 Typora `resolveImagePath` 尾部 `/` 归一化）。
+/// 输出跨盘符图片的绝对路径，UNC 共享路径使用带主机名的 `file://` URI。
 fn slash_absolute_reference(path: &Path, auto_escape_url: bool) -> Result<String> {
     let cleaned = clean_path(path);
+    #[cfg(windows)]
+    if windows_unc_share(&cleaned).is_some() {
+        return original_reference(&cleaned);
+    }
+
     let raw = cleaned.to_string_lossy();
     if is_windows_drive_path(&raw) || is_unc_path(&raw) {
         let slashed = raw.replace('\\', "/");
@@ -819,11 +858,16 @@ fn slash_absolute_reference(path: &Path, auto_escape_url: bool) -> Result<String
     }
 }
 
-/// 生成对齐 Typora 1.14.18 的绝对本地图片引用：
+/// 生成绝对本地图片引用，UNC 共享路径统一使用 `file://` URI：
 /// - `auto_escape_url == false`：保留原始 Windows 反斜杠路径（如 `D:\Images\pic.png`）；
 /// - `auto_escape_url == true`：转为 `/` 并执行 `escape_image_url` 百分号编码。
 fn windows_or_file_reference(path: &Path, auto_escape_url: bool) -> Result<String> {
     let cleaned = clean_path(path);
+    #[cfg(windows)]
+    if windows_unc_share(&cleaned).is_some() {
+        return original_reference(&cleaned);
+    }
+
     let raw = cleaned.to_string_lossy();
     if is_windows_drive_path(&raw) || is_unc_path(&raw) {
         if auto_escape_url {
@@ -836,7 +880,8 @@ fn windows_or_file_reference(path: &Path, auto_escape_url: bool) -> Result<Strin
     }
 }
 
-/// 严格复刻 Typora 1.14.18 `resolveImagePath` 的图片插入地址格式化引擎：
+/// 按 Typora 的相对路径偏好格式化图片地址。UNC 共享路径在需要绝对引用时使用 `file://`。
+///
 /// 1. 存在 `typora-root-url`：
 ///    - 目标位于 `root_dir` 内 → `/rel/path.png`（正斜杠）；
 ///    - 同盘位于 `root_dir` 外 → `../rel/path.png`（正斜杠）；
@@ -1105,36 +1150,6 @@ pub fn image_alt_from_name(path: &Path) -> String {
         .replace(']', "\\]")
 }
 
-/// 按 Typora 1.14.18 规则生成不冲突的目标文件路径：同名已存在时追加 `-<millis>-<seq>`（不做内容去重）。
-pub fn unique_typora_file_path(target_dir: &Path, file_name: &str) -> PathBuf {
-    let safe = sanitize_image_filename(file_name);
-    let candidate = target_dir.join(&safe);
-    if !candidate.exists() {
-        return candidate;
-    }
-    let path = Path::new(&safe);
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("image");
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty());
-    loop {
-        let suffix = typora_temp_string();
-        let name = match ext {
-            Some(ext) => format!("{stem}-{suffix}.{ext}"),
-            None => format!("{stem}-{suffix}"),
-        };
-        let next = target_dir.join(name);
-        if !next.exists() {
-            return next;
-        }
-    }
-}
-
 /// 按 Typora 1.14.18 规则即时复制本地图片到目标目录（不做内容去重，重名追加 `-<millis>-<seq>`）。
 /// 若源图片已直接位于目标目录内则跳过复制，直接返回规范化引用。
 pub fn copy_image_typora(
@@ -1156,10 +1171,12 @@ pub fn copy_image_typora(
         .file_name()
         .and_then(|n| n.to_str())
         .context("源图片缺少有效文件名")?;
-    let dest = unique_typora_file_path(target_dir, file_name);
-    fs::copy(src, &dest).with_context(|| {
-        format!("无法复制图片 {} 到 {}", src.display(), dest.display())
-    })?;
+    let mut source = fs::File::open(src)
+        .with_context(|| format!("无法打开源图片 {}", src.display()))?;
+    let mut temp = tempfile::NamedTempFile::new_in(target_dir)?;
+    io::copy(&mut source, temp.as_file_mut())
+        .with_context(|| format!("无法复制图片 {}", src.display()))?;
+    let dest = publish_imported_image(temp, target_dir, file_name)?;
     let reference = format_image_reference_with_yaml(doc_path, yaml, &dest, settings)?;
     Ok((dest, reference))
 }
@@ -1176,15 +1193,43 @@ pub fn save_bytes_image_typora(
     let yaml = extract_front_matter_yaml(doc_source);
     fs::create_dir_all(target_dir)
         .with_context(|| format!("无法创建目标图片目录 {}", target_dir.display()))?;
-    let dest = unique_typora_file_path(target_dir, file_name);
     let mut temp = tempfile::NamedTempFile::new_in(target_dir)?;
     temp.write_all(bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(&dest)
-        .map_err(|e| e.error)
-        .with_context(|| format!("无法保存图片到 {}", dest.display()))?;
+    let dest = publish_imported_image(temp, target_dir, file_name)?;
     let reference = format_image_reference_with_yaml(doc_path, yaml, &dest, settings)?;
     Ok((dest, reference))
+}
+
+fn publish_imported_image(
+    mut temp: tempfile::NamedTempFile,
+    target_dir: &Path,
+    file_name: &str,
+) -> Result<PathBuf> {
+    temp.as_file().sync_all()?;
+    let safe_name = sanitize_image_filename(file_name);
+    let parts = Path::new(&safe_name);
+    let stem = parts.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+    let extension = parts.extension().and_then(|s| s.to_str());
+    let mut dest = target_dir.join(&safe_name);
+    loop {
+        // 发布时禁止覆盖，撞名后复用同一个临时文件。
+        match temp.persist_noclobber(&dest) {
+            Ok(_) => return Ok(dest),
+            Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists || dest.is_dir() => {
+                temp = error.file;
+                let suffix = typora_temp_string();
+                let name = match extension {
+                    Some(ext) => format!("{stem}-{suffix}.{ext}"),
+                    None => format!("{stem}-{suffix}"),
+                };
+                dest.set_file_name(name);
+            }
+            Err(error) => {
+                return Err(error.error)
+                    .with_context(|| format!("无法保存图片到 {}", dest.display()));
+            }
+        }
+    }
 }
 
 fn sanitize_image_filename(name: &str) -> String {

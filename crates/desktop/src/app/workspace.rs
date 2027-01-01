@@ -394,6 +394,11 @@ impl Workspace {
             WindowLaunch::NewBlank => this.focus_active_editor(window, cx),
             WindowLaunch::OpenFile(path) => this.open(path, window, cx),
             WindowLaunch::Primary { initial } => {
+                if let Some(store) = &this.session.store
+                    && let Err(error) = store.cleanup_obsolete_drafts()
+                {
+                    this.note(format!("无法清理旧版草稿：{error:#}"), cx);
+                }
                 let pending = this
                     .session
                     .store
@@ -719,22 +724,17 @@ impl Workspace {
 
     pub fn commit_zoom_bar_edit(
         &mut self,
-        refocus_editor: bool,
+        restore_focus: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(target) = self.zoom_bar.commit_edit(cx) {
+        if let Some(target) = self.zoom_bar.commit_edit(window, restore_focus, cx) {
             self.set_zoom_factor(target, cx);
-        }
-        if refocus_editor {
-            self.focus_active_editor(window, cx);
         }
     }
 
     pub fn cancel_zoom_bar_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.zoom_bar.cancel_edit(cx) {
-            self.focus_active_editor(window, cx);
-        }
+        self.zoom_bar.cancel_edit(window, cx);
     }
 
     pub fn toggle_status_bar(&mut self, cx: &mut Context<Self>) {
@@ -1586,8 +1586,9 @@ impl Workspace {
                         window,
                         cx,
                     );
+                    let default_ext = this.session.settings.file.effective_extension().to_owned();
                     if let Some(tab) = this.tab_by_id_mut(id) {
-                        tab.doc.handoff_recovered_draft(draft_path, draft, cx);
+                        tab.doc.handoff_recovered_draft(draft_path, draft, &default_ext, cx);
                     }
                     this.check_tab_disk(id, cx);
                 } else if answer == Some(1)
@@ -2436,7 +2437,19 @@ impl Workspace {
                 self.handle_external_drop(&paths, drop_pos, window, cx);
             }
             ResolvedDropAction::WebImages(items) => {
-                self.insert_web_images(items, Some(drop_pos), window, cx);
+                let target_pane = self.pane_at_position(drop_pos, cx);
+                if let Some(pane) = target_pane
+                    && pane != self.split.focused
+                    && self.pane(pane).active().is_some()
+                {
+                    self.split.focused = pane;
+                    self.sync_active_tab(window, cx);
+                }
+                if let Some(id) = self.active_tab_id() {
+                    self.insert_web_images(id, items, Some(drop_pos), window, cx);
+                } else {
+                    self.note("请先打开或新建文档后再插入图片", cx);
+                }
             }
             ResolvedDropAction::InlineBinaryImages(items) => {
                 self.insert_binary_images(items, Some(drop_pos), window, cx);
@@ -2476,6 +2489,7 @@ impl Workspace {
     /// 插入拖入或富文本粘贴得到的网页图片 / `data:image/...`（保留 `<a><img></a>`，按需异步下载）。
     fn insert_web_images(
         &mut self,
+        tab_id: TabId,
         items: Vec<DroppedWebImage>,
         drop_pos: Option<Point<Pixels>>,
         window: &mut Window,
@@ -2484,21 +2498,8 @@ impl Workspace {
         if items.is_empty() {
             return;
         }
-        if let Some(pos) = drop_pos {
-            let target_pane = self.pane_at_position(pos, cx);
-            if let Some(pane) = target_pane
-                && pane != self.split.focused
-                && self.pane(pane).active().is_some()
-            {
-                self.split.focused = pane;
-                self.sync_active_tab(window, cx);
-            }
-        }
-        let Some(tab_id) = self.active_tab_id() else {
-            self.note("请先打开或新建文档后再插入图片", cx);
-            return;
-        };
-        let Some(editor) = self.active_editor().cloned() else {
+        // 富文本粘贴沿用发出事件的标签，拖放则由落点解析目标标签。
+        let Some(editor) = self.tab_by_id(tab_id).map(|tab| tab.editor.clone()) else {
             return;
         };
         if editor.read(cx).readonly {
@@ -3369,7 +3370,7 @@ impl Workspace {
             self.paste_files(id, local_paths, window, cx);
         }
         if !web_items.is_empty() {
-            self.insert_web_images(web_items, None, window, cx);
+            self.insert_web_images(id, web_items, None, window, cx);
         } else if !had_local
             && let Some(text) = plain
             && let Some(tab) = self.tab_by_id(id)

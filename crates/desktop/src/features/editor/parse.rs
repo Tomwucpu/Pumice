@@ -537,6 +537,9 @@ impl EditorView {
             self.schedule_parse(cx);
             return;
         }
+        // 在旧块树和虚拟列表索引仍一致时记录视口位置。
+        let prev_scroll = self.editor.list.logical_scroll_top();
+        let anchor = self.capture_viewport_anchor();
         let options = self.markdown_options;
         let text = self.editor.doc.snapshot().to_string();
         let markdown = Markdown::parse_live(&text, options, self.editing_guard_line);
@@ -570,8 +573,6 @@ impl EditorView {
             .doc
             .line_start(clamped_line.saturating_sub(1));
         let guard_end = self.editor.doc.line_end(clamped_line);
-        let prev_scroll = self.editor.list.logical_scroll_top();
-        let anchor = self.capture_viewport_anchor();
         let (old_splice, new_count) = diff_block_splice(
             &old_items,
             &self.editor.block_tree.items,

@@ -21,7 +21,7 @@ fn unicode_history_tracks_saved_text() {
 
 #[test]
 fn discovers_exact_markers_and_interactive_ranges() {
-    let text = "# 标题 **加粗**\r\n\r\n- [x] 任务\r\n\r\n![中文](pumice-pending:a)\n";
+    let text = "# 标题 **加粗**\r\n\r\n- [x] 任务\r\n\r\n![中文](./assets/cover.png)\n";
     let syntax = Markdown::parse(text);
     let tokens: Vec<_> = syntax
         .markers
@@ -30,9 +30,9 @@ fn discovers_exact_markers_and_interactive_ranges() {
         .collect();
     assert_eq!(syntax.headings[0].title, "标题 加粗");
     // 列表标记（含尾随空白）现在也是可隐藏标记，由固定宽度的标记槽接管。
-    assert_eq!(tokens, ["# ", "**", "**", "- ", "![中文](pumice-pending:a)"]);
+    assert_eq!(tokens, ["# ", "**", "**", "- ", "![中文](./assets/cover.png)"]);
     assert_eq!(&text[syntax.tasks[0].range.clone()], "[x]");
-    assert_eq!(syntax.pictures[0].target, "pumice-pending:a");
+    assert_eq!(syntax.pictures[0].target, "./assets/cover.png");
 }
 
 #[test]

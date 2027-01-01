@@ -1224,8 +1224,9 @@ fn try_plan_tsv_paste(
         return None;
     }
     let table_md = crate::Table::from_tsv(clean, nl)?;
-    let at = sel.head.min(text.len());
-    let (line_start, line_end, _) = line_bounds(text, at);
+    let (line_start, line_end, _) = line_bounds(text, sel.head);
+    // 光标可能在 CRLF 中间，插入点须停在正文末尾，保留完整换行。
+    let at = text.floor_char_boundary(sel.head.min(line_end));
     let prefix = container_prefix_at(text, md, at, opts);
     let line = &text[line_start..line_end];
     let marker_body_start = parse_prefix(line)

@@ -33,6 +33,21 @@ fn apply_paste(
 }
 
 #[test]
+fn tsv_paste_preserves_carriage_returns_at_the_caret() {
+    let paragraph = "段落";
+    for ending in ["\r", "\r\n"] {
+        let source = format!("{paragraph}{ending}");
+        let tsv = "名称\t值\n甲\t乙";
+        let options = EditOptions::default();
+        let caret = Selection::caret(paragraph.len() + 1);
+        let (pasted, _, parsed) = apply_paste(&source, caret, tsv, PasteMode::Rich, options);
+        assert!(pasted.starts_with(paragraph));
+        assert!(pasted.ends_with(ending));
+        assert_eq!(parsed.tables.len(), 1, "{pasted:?}");
+    }
+}
+
+#[test]
 fn sanitize_clipboard_text_matches_typora_rules() {
     assert_eq!(
         sanitize_clipboard_text("\r\n\n  a\u{00A0}b\u{200B}c\x01\x07\td\r\n  e\n\r\n", true),

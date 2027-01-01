@@ -117,26 +117,17 @@ fn execute_draft_write(
     store: &Store,
     key: (u64, u64),
     draft: &Draft,
-    archive_name: Option<&str>,
+    archive_name: &str,
     handoff_from: Option<&Path>,
 ) -> Result<bool> {
     let _io = gate.lock_io();
     if !gate.is_current(seq) {
         return Ok(false);
     }
-    match (handoff_from, archive_name) {
-        (Some(old_path), Some(archive)) => {
-            store.handoff_pending_tab_draft_with_archive(key.0, key.1, old_path, draft, archive)?;
-        }
-        (None, Some(archive)) => {
-            store.save_tab_draft_with_archive(key.0, key.1, draft, archive)?;
-        }
-        (Some(old_path), None) => {
-            store.handoff_pending_tab_draft(key.0, key.1, old_path, draft)?;
-        }
-        (None, None) => {
-            store.save_tab_draft(key.0, key.1, draft)?;
-        }
+    if let Some(old_path) = handoff_from {
+        store.handoff_pending_tab_draft_with_archive(key.0, key.1, old_path, draft, archive_name)?;
+    } else {
+        store.save_tab_draft_with_archive(key.0, key.1, draft, archive_name)?;
     }
     gate.last_written_seq.store(seq, Ordering::Release);
     Ok(true)
@@ -600,88 +591,45 @@ impl TabDocState {
         }
     }
 
-    /// 恢复草稿被用户接受后立即在后台交接至当前窗口草稿（先写新、再删旧，写盘失败时保留旧记录）。
+    /// 恢复草稿以拆分格式交接：先提交新正文和元数据，再移除原恢复记录。
     pub fn handoff_recovered_draft(
         &mut self,
         old_path: PathBuf,
         draft: Draft,
+        default_ext: &str,
         cx: &mut Context<Workspace>,
     ) {
         self.draft_timer.take();
         self.recovered_draft_path = Some(old_path.clone());
-        self.spawn_draft_write(draft, None, Some(old_path), cx);
+        let archive_name = self.draft_archive_name(default_ext);
+        self.spawn_draft_write(draft, archive_name, None, Some(old_path), cx);
     }
 
-    fn spawn_draft_write_snapshot(
-        &mut self,
-        mut draft: Draft,
-        snapshot: pumice_core::Rope,
-        archive_name: Option<String>,
-        handoff_from: Option<PathBuf>,
-        cx: &mut Context<Workspace>,
-    ) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
-        let tab_id = self.tab_id;
-        let key = (self.window_id, tab_id.0);
-        let gate = self.draft_gate.clone();
-        let seq = gate.next_seq();
-        self.draft_write_in_flight = true;
-
-        cx.spawn(async move |weak, cx| {
-            let bg_gate = gate.clone();
-            let bg_handoff = handoff_from.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if !bg_gate.is_current(seq) {
-                        return Ok(false);
-                    }
-                    draft.source = snapshot.to_string();
-                    execute_draft_write(
-                        &bg_gate,
-                        seq,
-                        &store,
-                        key,
-                        &draft,
-                        archive_name.as_deref(),
-                        bg_handoff.as_deref(),
-                    )
-                })
-                .await;
-            _ = weak.update(cx, |this, cx| {
-                let Some(tab) = this.tab_by_id_mut(tab_id) else {
-                    return;
-                };
-                match result {
-                    Ok(true) => {
-                        if let Some(old) = handoff_from
-                            && tab.doc.recovered_draft_path.as_ref() == Some(&old)
-                        {
-                            tab.doc.recovered_draft_path = None;
-                        }
-                        if tab.doc.draft_gate.is_current(seq) {
-                            tab.doc.draft_write_in_flight = false;
-                        }
-                    }
-                    Ok(false) => {}
-                    Err(error) => {
-                        if tab.doc.draft_gate.is_current(seq) {
-                            tab.doc.draft_write_in_flight = false;
-                            this.note(format!("无法保存恢复草稿：{error:#}"), cx);
-                        }
-                    }
-                }
-            });
-        })
-        .detach();
+    fn draft_archive_name(&mut self, default_ext: &str) -> String {
+        self.draft_archive_name
+            .get_or_insert_with(|| {
+                let stem = self
+                    .path
+                    .as_deref()
+                    .and_then(Path::file_stem)
+                    .and_then(|value| value.to_str())
+                    .unwrap_or("未命名");
+                let ext = self
+                    .path
+                    .as_deref()
+                    .and_then(Path::extension)
+                    .and_then(|value| value.to_str())
+                    .unwrap_or(default_ext);
+                Store::format_draft_archive_name(stem, ext)
+            })
+            .clone()
     }
 
     fn spawn_draft_write(
         &mut self,
-        draft: Draft,
-        archive_name: Option<String>,
+        mut draft: Draft,
+        archive_name: String,
+        snapshot: Option<pumice_core::Rope>,
         handoff_from: Option<PathBuf>,
         cx: &mut Context<Workspace>,
     ) {
@@ -700,13 +648,20 @@ impl TabDocState {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    // 定时落盘在后台展开 Rope，恢复交接直接复用已读取的正文。
+                    if let Some(snapshot) = snapshot {
+                        if !bg_gate.is_current(seq) {
+                            return Ok(false);
+                        }
+                        draft.source = snapshot.to_string();
+                    }
                     execute_draft_write(
                         &bg_gate,
                         seq,
                         &store,
                         key,
                         &draft,
-                        archive_name.as_deref(),
+                        &archive_name,
                         bg_handoff.as_deref(),
                     )
                 })
@@ -768,30 +723,12 @@ impl TabDocState {
                     content_file: None,
                     caret: ed.selection.head,
                 };
-                let archive_name = tab
-                    .doc
-                    .draft_archive_name
-                    .get_or_insert_with(|| {
-                        let stem = draft_meta
-                            .path
-                            .as_deref()
-                            .and_then(Path::file_stem)
-                            .and_then(|v| v.to_str())
-                            .unwrap_or("未命名");
-                        let ext = draft_meta
-                            .path
-                            .as_deref()
-                            .and_then(Path::extension)
-                            .and_then(|v| v.to_str())
-                            .unwrap_or(&default_ext);
-                        Store::format_draft_archive_name(stem, ext)
-                    })
-                    .clone();
+                let archive_name = tab.doc.draft_archive_name(&default_ext);
                 let handoff_from = tab.doc.recovered_draft_path.clone();
-                tab.doc.spawn_draft_write_snapshot(
+                tab.doc.spawn_draft_write(
                     draft_meta,
-                    snapshot,
-                    Some(archive_name),
+                    archive_name,
+                    Some(snapshot),
                     handoff_from,
                     cx,
                 );
@@ -1174,7 +1111,7 @@ mod tests {
             &store,
             (1, 1),
             &sample_draft("stale-content"),
-            None,
+            "测试草稿.md",
             None,
         )
         .unwrap();
@@ -1185,12 +1122,13 @@ mod tests {
     }
 
     #[test]
-    fn write_then_discard_leaves_no_draft_or_legacy_handoff_source() {
+    fn write_then_discard_leaves_no_draft_or_recovered_source() {
         let (root, store) = temp_store("write-then-discard");
         let gate = DraftIoGate::default();
-        let legacy = sample_draft("legacy-body");
-        store.save_draft(&legacy).unwrap();
-        let legacy_path = root.join("draft.json");
+        store
+            .save_tab_draft_with_archive(9, 1, &sample_draft("待恢复正文"), "待恢复.md")
+            .unwrap();
+        let recovered = store.tab_draft_path(9, 1);
 
         let write_seq = gate.next_seq();
         assert!(
@@ -1200,12 +1138,12 @@ mod tests {
                 &store,
                 (1, 1),
                 &sample_draft("edited"),
-                None,
-                Some(&legacy_path),
+                "测试草稿.md",
+                Some(&recovered),
             )
             .unwrap()
         );
-        assert!(!legacy_path.exists());
+        assert!(!recovered.exists());
         assert_eq!(store.list_pending_drafts().unwrap().len(), 1);
 
         let discard_seq = gate.next_seq();
@@ -1215,11 +1153,13 @@ mod tests {
     }
 
     #[test]
-    fn superseded_discard_preserves_newer_window_draft_but_cleans_extra_legacy_path() {
+    fn superseded_discard_preserves_newer_tab_draft_but_cleans_recovered_source() {
         let (root, store) = temp_store("superseded-discard");
         let gate = DraftIoGate::default();
-        store.save_draft(&sample_draft("old-legacy")).unwrap();
-        let legacy_path = root.join("draft.json");
+        store
+            .save_tab_draft_with_archive(9, 1, &sample_draft("待恢复正文"), "待恢复.md")
+            .unwrap();
+        let recovered = store.tab_draft_path(9, 1);
 
         let discard_seq = gate.next_seq();
         let newer_write_seq = gate.next_seq();
@@ -1231,22 +1171,22 @@ mod tests {
                 &store,
                 (1, 1),
                 &sample_draft("fresh-doc"),
-                None,
+                "测试草稿.md",
                 None,
             )
             .unwrap()
         );
-        // 晚到的旧清理任务不得删除更新的 session-1-1.json，但仍应清理已逻辑放弃的旧 legacy 路径。
+        // 晚到的旧清理任务不得删除更新的 session-1-1.json，但仍应清理已放弃的恢复记录。
         execute_draft_discard(
             &gate,
             discard_seq,
             &store,
             (1, 1),
-            std::slice::from_ref(&legacy_path),
+            std::slice::from_ref(&recovered),
         )
         .unwrap();
 
-        assert!(!legacy_path.exists());
+        assert!(!recovered.exists());
         let pending = store.list_pending_drafts().unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].1.source, "fresh-doc");
@@ -1266,7 +1206,7 @@ mod tests {
                 &store,
                 (1, 1),
                 &sample_draft("saved-doc"),
-                None,
+                "测试草稿.md",
                 None,
             )
             .unwrap()
@@ -1293,15 +1233,17 @@ mod tests {
     fn close_takes_over_cleanup_already_queued_by_save() {
         let (root, store) = temp_store("save-then-close");
         store
-            .save_tab_draft(1, 1, &sample_draft("saved-doc"))
+            .save_tab_draft_with_archive(1, 1, &sample_draft("saved-doc"), "已保存.md")
             .unwrap();
         store
-            .save_window_draft(2, &sample_draft("other-window"))
+            .save_tab_draft_with_archive(2, 1, &sample_draft("other-window"), "其他窗口.md")
             .unwrap();
-        store.save_draft(&sample_draft("recovered-source")).unwrap();
+        store
+            .save_tab_draft_with_archive(9, 1, &sample_draft("recovered-source"), "待恢复.md")
+            .unwrap();
         let mut session = TabDocState::new(1, TabId(1), None, 1);
         session.store = Some(store.clone());
-        session.recovered_draft_path = Some(root.join("draft.json"));
+        session.recovered_draft_path = Some(store.tab_draft_path(9, 1));
 
         // 模拟关窗先于后台任务执行，关窗必须接手本窗口草稿和原恢复记录。
         session.prepare_draft_discard().unwrap();
@@ -1318,7 +1260,7 @@ mod tests {
     fn queued_new_write_does_not_keep_old_draft_on_disk() {
         let (root, store) = temp_store("discard-before-new-write");
         store
-            .save_tab_draft(1, 1, &sample_draft("saved-doc"))
+            .save_tab_draft_with_archive(1, 1, &sample_draft("saved-doc"), "已保存.md")
             .unwrap();
         let gate = DraftIoGate::default();
         let discard_seq = gate.next_seq();
@@ -1333,7 +1275,7 @@ mod tests {
                 &store,
                 (1, 1),
                 &sample_draft("fresh-doc"),
-                None,
+                "测试草稿.md",
                 None,
             )
             .unwrap()
@@ -1349,7 +1291,7 @@ mod tests {
     fn closing_untouched_window_preserves_unclaimed_recovery_draft() {
         let (root, store) = temp_store("unclaimed-draft");
         store
-            .save_window_draft(1, &sample_draft("previous-run"))
+            .save_tab_draft_with_archive(1, 1, &sample_draft("previous-run"), "上次会话.md")
             .unwrap();
         let mut session = TabDocState::new(1, TabId(1), None, 1);
         session.store = Some(store.clone());
